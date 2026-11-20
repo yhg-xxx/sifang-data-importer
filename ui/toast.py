@@ -15,17 +15,21 @@
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer
 from PySide6.QtWidgets import QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QWidget
 
-from ui.theme import BORDER, CARD_BG, DANGER, PRIMARY, SUCCESS, TEXT, WARNING
+from ui.theme import current_theme
 
 _TOP = 24    # 距父窗口顶部
 _GAP = 12    # 多条消息间距
 
-_KINDS = {
-    "success": (SUCCESS, "✓"),
-    "error": (DANGER, "×"),
-    "warning": (WARNING, "!"),
-    "info": (PRIMARY, "i"),
-}
+
+def _build_kinds() -> dict:
+    """返回当前主题下的 kind→(颜色, 图标) 映射（每次调用，主题切换自动生效）。"""
+    p = current_theme()
+    return {
+        "success": (p["SUCCESS"], "✓"),
+        "error": (p["DANGER"], "×"),
+        "warning": (p["WARNING"], "!"),
+        "info": (p["PRIMARY"], "i"),
+    }
 
 
 class Toast(QFrame):
@@ -35,15 +39,16 @@ class Toast(QFrame):
 
     def __init__(self, parent: QWidget, text: str, kind: str = "info", duration_ms: int = 3000):
         super().__init__(parent)
-        color, icon = _KINDS[kind]
+        palette = current_theme()
+        color, icon = _build_kinds()[kind]
 
         self._closing = False
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)  # 不拦截鼠标点击
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setObjectName("toast")
         self.setStyleSheet(
-            f"QFrame#toast {{ background-color: {CARD_BG};"
-            f" border: 1px solid {BORDER}; border-radius: 8px; }}"
+            f"QFrame#toast {{ background-color: {palette['TOAST_BG']};"
+            f" border: 1px solid {palette['BORDER']}; border-radius: 8px; }}"
         )
 
         icon_label = QLabel(icon, self)
@@ -55,7 +60,7 @@ class Toast(QFrame):
         )
 
         text_label = QLabel(text, self)
-        text_label.setStyleSheet(f"color: {TEXT}; font-size: 13px;")
+        text_label.setStyleSheet(f"color: {palette['TEXT']}; font-size: 13px;")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 10, 16, 10)

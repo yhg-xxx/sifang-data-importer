@@ -1,5 +1,6 @@
 """导入编排器 - 协调 Excel 流式读取与数据库批量写入"""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from typing import Any
 
@@ -170,6 +171,7 @@ def _import_sheet(
     table_name: str,
     schema: str,
     progress_callback=None,
+    batch_size: int = BATCH_SIZE,
 ) -> tuple[int | Any, list[
     dict[str, str | list[tuple[str, str]] | dict | Any] | dict[str, str | list[tuple[str, str]] | dict | Any] | dict[
         str, int | str | list[Any] | dict]], list[str]] | None:
@@ -190,7 +192,7 @@ def _import_sheet(
     display_map = _get_column_display_map()
 
     for batch_start_row, batch in excel_reader.iter_sheet_rows_from_workbook(
-        wb, sheet_name, BATCH_SIZE
+        wb, sheet_name, batch_size
     ):
         batch_index += 1
         row_nums = [rn for rn, _ in batch]
@@ -341,26 +343,35 @@ def _connection_alive(conn) -> bool | None:
             pass
 
 
-def _record_failed(
-    failed_tables: dict,
+def _make_failed_result(
     table_name: str,
     sheet_name: str,
     error_text: str,
     row_errors: list,
-    progress_callback=None,
-) -> None:
-    """记录一张失败表（状态持久化失败不影响导入流程），并提示继续。"""
-    failed_tables[table_name] = {
+) -> dict:
+    """构造一张失败表的结果 dict（纯数据，不写 local_db）。"""
+    return {
+        "ok": False,
+        "table_name": table_name,
         "sheet_name": sheet_name,
         "error": error_text,
         "errors": row_errors,
     }
-    try:
-        local_db.update_import_result(table_name, False)
-    except Exception:
-        pass
-    if progress_callback:
-        progress_callback(0, 0, f"表 [{table_name}] 导入失败，已跳过，继续下一表...")
+
+
+def _make_success_result(
+    table_name: str,
+    sheet_name: str,
+    rows: int,
+) -> dict:
+    """构造一张成功表的结果 dict（纯数据，不写 local_db）。"""
+    return {
+        "ok": True,
+        "table_name": table_name,
+        "sheet_name": sheet_name,
+        "rows": rows,
+        "import_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
 
 
 def _import_one_sheet(
@@ -369,12 +380,18 @@ def _import_one_sheet(
     sheet_name: str,
     table_name: str,
     schema: str,
-    table_row_counts: dict,
-    failed_tables: dict,
     progress_callback=None,
-) -> None:
-    """导入单表：成功则提交并记入 table_row_counts；数据/表级错误则回滚该表、
-    记入 failed_tables 后返回（流程继续后续表）；连接级错误向上抛出中止整个流程。"""
+    batch_size: int = BATCH_SIZE,
+) -> dict:
+    """导入单表，返回结果 dict。
+
+    返回：
+        成功: {"ok": True, "table_name", "sheet_name", "rows": int, "import_time": str}
+        失败: {"ok": False, "table_name", "sheet_name", "error": str, "errors": list[dict]}
+
+    本函数是纯函数：不修改任何外部 dict、不写 local_db，可安全在多线程中复用。
+    唯一会向上 raise 的是连接级错误（SELECT 1 探活失败），由调用方捕获中止全程。
+    """
     cursor = conn.cursor()
     cursor.fast_executemany = True
     try:
@@ -384,6 +401,7 @@ def _import_one_sheet(
         # 流式写入当前表
         sheet_rows, row_errors, bulk_error_msgs = _import_sheet(
             conn, wb, sheet_name, table_name, schema, progress_callback,
+            batch_size=batch_size,
         )
 
         if row_errors or bulk_error_msgs:
@@ -394,33 +412,28 @@ def _import_one_sheet(
                 else "批量插入失败，但逐行诊断未发现异常数据，原始数据库报错：\n"
                      + "\n\n".join(bulk_error_msgs)
             )
-            _record_failed(
-                failed_tables, table_name, sheet_name, error_text, row_errors,
-                progress_callback,
-            )
-            return
-
-        table_row_counts[table_name] = sheet_rows
+            if progress_callback:
+                progress_callback(
+                    0, 0,
+                    f"表 [{table_name}] 导入失败，已跳过，继续下一表...",
+                )
+            return _make_failed_result(table_name, sheet_name, error_text, row_errors)
 
         # pyodbc autocommit=False 时需用 conn.commit() 提交 ODBC 层事务
         conn.commit()
+        return _make_success_result(table_name, sheet_name, sheet_rows)
     except Exception as e:
         _safe_rollback(conn)
         if not _connection_alive(conn):
-            # 连接级错误：后续表必然全部失败，中止整个流程
+            # 连接级错误：后续表必然全部失败，向上 raise 中止整个流程
             raise
-        # 表级错误（权限、锁等）：记录后继续后续表
-        _record_failed(
-            failed_tables, table_name, sheet_name, str(e), [],
-            progress_callback,
-        )
-    else:
-        # 成功后才记录状态与最后导入时间（状态写入失败不影响已提交的数据）
-        import_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        try:
-            local_db.update_import_result(table_name, True, import_time)
-        except Exception:
-            pass
+        # 表级错误（权限、锁等）：返回失败结果，由主线程汇总后继续后续表
+        if progress_callback:
+            progress_callback(
+                0, 0,
+                f"表 [{table_name}] 导入失败：{e}",
+            )
+        return _make_failed_result(table_name, sheet_name, str(e), [])
     finally:
         try:
             cursor.close()
@@ -455,7 +468,11 @@ def run_import(
     selected_sheets: list[dict],
     schema: str = "dbo",
     progress_callback=None,
-) -> None | dict[str, str | dict[Any, Any] | bool | Any] | dict:
+    parallel: bool = False,
+    max_workers: int = 4,
+    batch_size: int = BATCH_SIZE,
+    db_params: dict | None = None,
+) -> dict:
     """执行完整导入流程。
 
     逐表独立事务：某表数据错误时仅回滚该表、记录失败并继续导入后续表，
@@ -463,11 +480,16 @@ def run_import(
     有失败表时自动在源文件同目录生成错误名单 xlsx。
 
     参数:
-        conn: pyodbc.Connection 对象
+        conn: pyodbc.Connection 对象（串行模式使用；并行模式下每个 worker 线程自建连接）
         excel_path: .xlsx 文件路径
         selected_sheets: [{"sheet_name": str, "table_name": str}, ...]
         schema: 数据库 schema 名称
         progress_callback: (current: int, total: int, message: str) -> None
+        parallel: 是否启用并行导入（默认 False）
+        max_workers: 并行时的 worker 线程数（2~16，超界自动收敛）
+        batch_size: 每次批量写入 SQL Server 的行数（默认 5000，可设置面板配置）
+        db_params: {"server", "database", "username", "password"} dict，并行模式下必填
+            （每个 worker 线程用它自建连接）；串行模式忽略此参数
 
     返回:
         {
@@ -494,7 +516,7 @@ def run_import(
     actual_count = len(selected_sheets)
 
     try:
-        # ── 1. 检查数据库表是否存在 ──
+        # ── 1. 检查数据库表是否存在（串行完成，一次网络往返） ──
         if progress_callback:
             progress_callback(0, actual_count, "正在检查数据库表结构...")
 
@@ -506,32 +528,33 @@ def run_import(
                 "请先执行建表脚本 create_all_tables.sql"
             )
 
-        # ── 2. 打开 Excel 一次，所有 sheet 共用 ──
-        if progress_callback:
-            progress_callback(0, actual_count, "正在读取 Excel 文件...")
-        wb = CalamineWorkbook.from_path(excel_path)
-
-        try:
-            # ── 3. 逐表导入，每表一个事务；失败记录后继续下一表 ──
-            for i, item in enumerate(selected_sheets):
-                if progress_callback:
-                    progress_callback(
-                        i, actual_count,
-                        f"正在导入 ({i+1}/{actual_count}) {item['table_name']}..."
-                    )
-                _import_one_sheet(
-                    conn, wb, item["sheet_name"], item["table_name"], schema,
-                    table_row_counts, failed_tables, progress_callback,
+        # ── 2. 导入（串行 / 并行 二选一） ──
+        if parallel and actual_count > 1:
+            _run_parallel_import(
+                excel_path, selected_sheets, schema, max_workers, batch_size,
+                actual_count, table_row_counts, failed_tables,
+                progress_callback, db_params,
+            )
+        else:
+            # 串行：复用调用方传进来的 conn；wb 主线程打开一次，所有 sheet 共用
+            if progress_callback:
+                progress_callback(0, actual_count, "正在读取 Excel 文件...")
+            wb = CalamineWorkbook.from_path(excel_path)
+            try:
+                _run_sequential_import(
+                    conn, wb, selected_sheets, schema, batch_size,
+                    actual_count, table_row_counts, failed_tables,
+                    progress_callback,
                 )
-        finally:
-            wb.close()
+            finally:
+                wb.close()
 
         if progress_callback:
             progress_callback(actual_count, actual_count, "导入完成")
 
         end_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # ── 4. 有失败表时自动生成错误名单 xlsx（生成失败不影响导入结果） ──
+        # ── 3. 有失败表时自动生成错误名单 xlsx（生成失败不影响导入结果） ──
         error_list_path = ""
         list_note = ""
         if failed_tables:
@@ -563,10 +586,162 @@ def run_import(
             file_name, start_time, table_row_counts, str(e), failed_tables,
         )
 
-    # ── 5. 记录日志 ──
+    # ── 4. 记录日志（成功 / 失败都要落盘） ──
     try:
         logger.log_import(result)
     except Exception:
         pass
 
     return result
+
+
+def _run_sequential_import(
+    conn,
+    wb,
+    selected_sheets: list[dict],
+    schema: str,
+    batch_size: int,
+    actual_count: int,
+    table_row_counts: dict,
+    failed_tables: dict,
+    progress_callback=None,
+) -> None:
+    """串行逐表导入（主线程单连接、单次打开的 wb 共用）。
+
+    _import_one_sheet 现返回纯 dict；本函数负责遍历、汇总结果、统一写 local_db。
+    连接级错误（SELECT 1 探活失败）会向 run_import 外层 raise 中止全程。
+    """
+    for i, item in enumerate(selected_sheets):
+        if progress_callback:
+            progress_callback(
+                i, actual_count,
+                f"正在导入 ({i+1}/{actual_count}) {item['table_name']}..."
+            )
+        result = _import_one_sheet(
+            conn, wb, item["sheet_name"], item["table_name"], schema,
+            progress_callback, batch_size=batch_size,
+        )
+        if result["ok"]:
+            table_row_counts[result["table_name"]] = result["rows"]
+            _update_local_status_safe(result["table_name"], True, result["import_time"])
+        else:
+            failed_tables[result["table_name"]] = {
+                "sheet_name": result["sheet_name"],
+                "error": result["error"],
+                "errors": result["errors"],
+            }
+            _update_local_status_safe(result["table_name"], False)
+
+
+def _run_parallel_import(
+    excel_path: str,
+    selected_sheets: list[dict],
+    schema: str,
+    max_workers: int,
+    batch_size: int,
+    actual_count: int,
+    table_row_counts: dict,
+    failed_tables: dict,
+    progress_callback,
+    db_params: dict | None,
+) -> None:
+    """并行逐表导入（ThreadPoolExecutor，每 worker 线程自建 db 连接 + 自建 wb）。
+
+    安全边界：
+    - 每个 worker 线程独立建 pyodbc 连接（pyodbc 连接不跨线程共享）
+    - 每个 worker 线程独立打开 CalamineWorkbook（避免 python-calamine 线程安全依赖）
+    - 各线程只返回纯 dict 结果，主线程统一汇总 + 写 local_db（SQLite WAL 单连接串行写）
+    - 连接级错误（SELECT 1 探活失败）在 worker 中 raise，主线程捕获后 shutdown 全部未完成任务
+    """
+    if not db_params:
+        raise ValueError("并行导入需要提供 db_params（server / database / username / password）")
+
+    workers = max(2, min(16, int(max_workers)))
+
+    def _worker_task(item: dict) -> dict:
+        """单表导入任务：worker 线程内自建连接与 workbook，返回纯结果 dict。"""
+        w_conn = None
+        w_wb = None
+        try:
+            w_conn = database.connect(
+                db_params.get("server", ""),
+                db_params.get("database", ""),
+                db_params.get("username", ""),
+                db_params.get("password", ""),
+            )
+            w_wb = CalamineWorkbook.from_path(excel_path)
+            return _import_one_sheet(
+                w_conn, w_wb, item["sheet_name"], item["table_name"], schema,
+                progress_callback=None,  # 并行下多线程回调不唯一，主线程统一发
+                batch_size=batch_size,
+            )
+        finally:
+            if w_conn is not None:
+                try:
+                    w_conn.close()
+                except Exception:
+                    pass
+            if w_wb is not None:
+                try:
+                    w_wb.close()
+                except Exception:
+                    pass
+
+    completed = 0
+    aborted = False
+
+    if progress_callback:
+        progress_callback(
+            0, actual_count,
+            f"并行导入中（{workers} 线程），已完成 0/{actual_count}..."
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        # 启动所有任务：future → item 映射，方便失败时知道是哪张表
+        future_to_item = {
+            pool.submit(_worker_task, item): item
+            for item in selected_sheets
+        }
+
+        try:
+            for future in as_completed(future_to_item):
+                item = future_to_item[future]
+                try:
+                    result = future.result()
+                except Exception as e:
+                    # worker 线程里的异常（连接级错误）：标记中止，取消剩余任务
+                    aborted = True
+                    for f in future_to_item:
+                        f.cancel()
+                    raise  # 向上抛，让 run_import 外层走 build_failure_result
+
+                completed += 1
+                if result["ok"]:
+                    table_row_counts[result["table_name"]] = result["rows"]
+                    _update_local_status_safe(result["table_name"], True, result["import_time"])
+                else:
+                    failed_tables[result["table_name"]] = {
+                        "sheet_name": result["sheet_name"],
+                        "error": result["error"],
+                        "errors": result["errors"],
+                    }
+                    _update_local_status_safe(result["table_name"], False)
+
+                if progress_callback:
+                    progress_callback(
+                        completed, actual_count,
+                        f"并行导入中（{workers} 线程），已完成 {completed}/{actual_count}..."
+                    )
+        finally:
+            if aborted:
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True)
+
+
+def _update_local_status_safe(table_name: str, success: bool, import_time: str = "") -> None:
+    """主线程安全写 local_db：失败不抛异常、不影响导入结果返回。"""
+    try:
+        local_db.update_import_result(table_name, success, import_time)
+    except Exception:
+        pass

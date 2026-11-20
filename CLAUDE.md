@@ -38,7 +38,8 @@
 - Sheet 概览默认全选，支持逐行勾选、先点起始行再 Shift 点击结束行批量勾选、底部「全选」一键切换，并显示「已选 X/Y」
 - 导出 / 验证前拦截两类映射问题：Sheet 在本地映射中缺失；多个 Sheet 映射到同一张表（同时导入会被后导入的覆盖）
 - 导入前检查本次勾选的表是否全部存在，任一缺失则终止并提示执行 `create_all_tables.sql`
-- 按 Sheet 名称匹配数据库表，批量写入 SQL Server（每批 5000 行，`fast_executemany`）
+- 按 Sheet 名称匹配数据库表，批量写入 SQL Server（每批行数可配置，默认 5000 行；`fast_executemany`）
+- 菜单栏「设置」（Ctrl+,）统一管理导入参数（并行线程数、批次大小）与主题外观（亮色 / 暗色 / 跟随系统）；导入 worker 启动时自动读取最新配置，无需重启
 - 每次导入逐表独立事务：先清空目标表（DELETE，兼容无 TRUNCATE 权限环境），再重新插入全部数据
 - 导入失败不中断：某 Sheet 导入失败时仅回滚该表、自动跳过并继续导入后续表，全部表处理完后汇总「成功 X / 失败 Y」；仅连接断开等基础设施错误（`SELECT 1` 探活判定）中止整个流程
 - 导入内建逐批预检：NOT NULL（`company_name`、`industry`）、日期格式、字段长度；坏行在整个 Sheet 扫描完后判失败，批量插入失败时自动降级逐行诊断，定位到 Sheet、Excel 行号、列名与当前值
@@ -53,7 +54,7 @@
 - 数据库 / ODBC 原始报错经 `error_msgs.humanize_db_error` 翻译为中文提示；所有错误统一弹窗并附带联系信息（`ERROR_CONTACT`）
 - 记录导入 / 去重日志（开始 / 结束时间、状态、各表行数、失败表明细、错误名单路径），超 1MB 自动轮转，多实例写入加文件锁
 - 系统托盘驻留：关窗询问「直接退出（默认）/ 最小化到托盘」；托盘菜单「显示主窗口 / 退出」，双击图标恢复；任务运行中拒绝退出；托盘不可用时退化为关窗即退出
-- 统一亮色主题（`ui/theme.py`）与顶部居中堆叠的 Toast 轻提示（`ui/toast.py`）；内置「使用说明」窗口（目录胶囊跳转）
+- 三主题切换（亮色 / 暗色 / 跟随系统，运行时实时生效）与顶部居中堆叠的 Toast 轻提示（`ui/toast.py`）；内置「使用说明」窗口（目录胶囊跳转）
 - 支持「Sheet名-表映射」的增删改查、搜索筛选与批量替换；「列映射」只读展示 11 条约束
 - 打包为可运行的 .exe 文件
 
@@ -116,7 +117,8 @@ sifang-data-importer/
 │   ├── column_mapping_dialog.py # 列映射只读展示
 │   ├── help_dialog.py           # 使用说明窗口（目录胶囊跳转）
 │   ├── help_content.py          # 使用说明正文（HTML）
-│   ├── theme.py                 # 全局亮色主题 QSS
+│   ├── settings_dialog.py       # 设置对话框（导入参数 + 主题外观，Ctrl+, 打开）
+│   ├── theme.py                 # 全局主题：亮/暗/跟随系统，色板字典 + 动态 QSS + ThemeWatcher
 │   ├── toast.py                 # 顶部居中堆叠的非阻塞轻提示
 │   └── tray.py                  # 系统托盘图标与菜单
 ├── assets/                      # 图标资源（icon.png / icon.ico / icon_rounded_256.png）
@@ -216,6 +218,8 @@ Sheet 概览（勾选 + 序号 + 名称 + 最后导入时间，默认全选；Sh
 8. **错误集中与统一话术**：`ERROR_CONTACT` 集中联系信息，`error_msgs.humanize_db_error` 翻译底层报错；全局 `sys.excepthook` 兜底，工作线程异常只落日志不弹窗（QMessageBox 不可跨线程）。
 9. **UI 一致性与防误操作**：统一 `theme.py` QSS + `toast.py` 非阻塞提示；模态任务运行中拦截关闭（运行中的 QThread 被析构会崩溃）；导入前拦截「Sheet 无映射」「多 Sheet 映射同一表」；系统托盘支持最小化与彻底退出。
 10. **性能取舍**：整个任务只打开 workbook 一次；Sheet 名与 XML 条目用 zipfile；列映射与长度约束模块级缓存；表存在性检查与导入后 `COUNT(*)` 合并为单次批量 SQL，减少网络往返。
+11. **全局设置集中在 dedup_settings KV 表**：历史原因 `dedup_settings` 表名沿用，现承载去重三件事（mode / audit_col_index）与应用设置三件事（parallel_workers / batch_size / theme_mode）。统一一张表比多表更简单，KV 结构天然支持扩展。启动时 `clean_deprecated_keys()` 清废弃 key。
+12. **主题系统：色板字典 + 动态 QSS**：避免复制两份硬编码 QSS；`COLOR_PALETTES["light"]` / `COLOR_PALETTES["dark"]` 各 39 个色值 key，`QSS_TEMPLATE` 单次编写用 `{KEY}` 占位符插值。新增主题只需加一个色板字典。UI 组件运行时用 `current_theme()["KEY"]` 取值，QApplication.setStyleSheet 全局刷新实现运行时实时切换。ThemeWatcher 每 5 秒轮询 Windows 注册表 `AppsUseLightTheme` 检测系统主题变化。
 
 ---
 

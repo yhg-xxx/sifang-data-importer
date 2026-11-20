@@ -9,7 +9,7 @@ from PySide6.QtCore import QThread, Signal, QEventLoop
 
 from ui.connection_dialog import ConnectionDialog
 from ui.main_window import MainWindow
-from ui.theme import apply_theme
+from ui.theme import apply_theme, ThemeWatcher
 from ui.tray import TrayController
 
 from app import database as db_module
@@ -124,17 +124,8 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("四方信息源入库")
-    apply_theme(app)
 
-    # 系统托盘：不可用时（极少见）退化为原有行为——关窗即退出
-    tray = TrayController()
-    tray_available = TrayController.is_available()
-    if tray_available:
-        app.setWindowIcon(tray.icon)   # 顺带给窗口/任务栏同一图标
-
-
-    # 初始化本地 SQLite（在 main() 中执行而非模块导入期：exe 目录不可写等
-    # 失败场景下弹出可见提示后退出，避免双击 exe 无任何反应）
+    # ── 初始化本地 SQLite ──
     try:
         local_db.init_db()
     except Exception as e:
@@ -143,6 +134,30 @@ def main():
             f"本地数据库初始化失败：{e}\n\n{ERROR_CONTACT}",
         )
         return
+
+    # 清理废弃 key（历史遗留的 parallel_enabled 等）
+    try:
+        local_db.clean_deprecated_keys()
+    except Exception:
+        pass
+
+    # ── 应用主题（读设置 + 启动系统主题 watcher） ──
+    app_settings = local_db.get_app_settings()
+    apply_theme(app, app_settings["theme_mode"])
+
+    theme_watcher = None
+    if app_settings["theme_mode"] == "system":
+        theme_watcher = ThemeWatcher()
+        theme_watcher.theme_changed.connect(
+            lambda _: apply_theme(app, "system")
+        )
+        theme_watcher.start()
+
+    # ── 系统托盘：不可用时退化为原有行为——关窗即退出 ──
+    tray = TrayController()
+    tray_available = TrayController.is_available()
+    if tray_available:
+        app.setWindowIcon(tray.icon)   # 顺带给窗口/任务栏同一图标
 
     switch_result = {"payload": None}   # 主窗口切换连接成功时递来的新连接参数
 
@@ -237,6 +252,11 @@ def main():
 
         if switch_result["payload"] is None:
             break   # 正常关窗（含点 ✕ / 托盘退出）：结束程序
+
+    # 停掉系统主题 watcher（如果启动了）
+    if theme_watcher is not None:
+        theme_watcher.stop()
+        theme_watcher.wait(2000)
 
     tray.hide()   # 先撤图标再退出，避免退出后托盘残留
 

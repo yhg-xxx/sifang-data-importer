@@ -34,7 +34,7 @@ from ui.sheet_directory_dialog import SheetDirectoryDialog
 from ui.column_mapping_dialog import ColumnMappingDialog
 from ui.toast import toast
 from ui.confirm_dialog import ConfirmDialog
-from ui.theme import DANGER, TEXT
+from ui.theme import current_theme
 
 
 class SheetReaderWorker(QThread):
@@ -108,6 +108,11 @@ class MainWindow(QMainWindow):
         mapping_action = QAction("列映射", self)
         mapping_action.triggered.connect(self._open_column_mapping)
         menu_bar.addAction(mapping_action)
+
+        settings_action = QAction("设置", self)
+        settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        settings_action.triggered.connect(self._open_settings)
+        menu_bar.addAction(settings_action)
 
         about_action = QAction("使用说明", self)
         about_action.triggered.connect(self._show_about)
@@ -476,7 +481,7 @@ class MainWindow(QMainWindow):
             # Sheet名称（列2）— 上次导入失败的 Sheet 标红提示待补录
             name_item = QTableWidgetItem(name)
             if name in failed_set:
-                name_item.setForeground(QBrush(QColor(DANGER)))
+                name_item.setForeground(QBrush(QColor(current_theme()['DANGER'])))
                 name_item.setToolTip("上次导入失败：待业务修正后补录")
             self._sheet_table.setItem(i, 2, name_item)
 
@@ -693,10 +698,10 @@ class MainWindow(QMainWindow):
             name_item = self._sheet_table.item(i, 2)
             if name_item:
                 if name in failed_set:
-                    name_item.setForeground(QBrush(QColor(DANGER)))
+                    name_item.setForeground(QBrush(QColor(current_theme()['DANGER'])))
                     name_item.setToolTip("上次导入失败：待业务修正后补录")
                 else:
-                    name_item.setForeground(QBrush(QColor(TEXT)))
+                    name_item.setForeground(QBrush(QColor(current_theme()['TEXT'])))
                     name_item.setToolTip("")
 
     def _open_sheet_directory(self):
@@ -716,6 +721,13 @@ class MainWindow(QMainWindow):
         self._mapping_dlg.show()
         self._mapping_dlg.raise_()
         self._mapping_dlg.activateWindow()
+
+    def _open_settings(self):
+        """打开「设置」对话框（模态）。"""
+        from ui.settings_dialog import SettingsDialog
+        dlg = SettingsDialog(self)
+        dlg.exec()
+        dlg.deleteLater()
 
     def _show_about(self):
         """打开「使用说明」帮助窗口（非模态，可边看边操作）。"""
@@ -807,12 +819,17 @@ class MainWindow(QMainWindow):
             )
         confirm = ConfirmDialog("导入", selected, self._excel_path, self, warning=warning)
         confirm_result = confirm.exec()
+        parallel_enabled = False
+        if confirm_result == ConfirmDialog.DialogCode.Accepted:
+            parallel_enabled = confirm.settings()["parallel_enabled"]
         confirm.deleteLater()
         if confirm_result != ConfirmDialog.DialogCode.Accepted:
             return
 
         dialog = ImportDialog(
-            self._excel_path, self._schema, selected, self._db_params, self,
+            self._excel_path, self._schema, selected, self._db_params,
+            parallel_enabled=parallel_enabled,
+            parent=self,
         )
         dialog.exec()
         dialog.deleteLater()

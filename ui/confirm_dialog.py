@@ -9,14 +9,20 @@ from PySide6.QtWidgets import (
     QPushButton,
     QLabel,
     QAbstractItemView,
+    QCheckBox,
 )
 from PySide6.QtCore import Qt
 
-from ui.theme import WARNING
+from ui.theme import current_theme
 
 
 class ConfirmDialog(QDialog):
-    """确认导入/验证的模态对话框，展示 sheet→表名映射。"""
+    """确认导入/验证的模态对话框，展示 sheet→表名映射。
+
+    导入模式下额外显示「并行导入」checkbox（多线程同时写入不同表）；
+    线程数已统一到菜单栏「设置」对话框管理，此处仅决定本次是否启用并行。
+    验证模式下并行区隐藏。
+    """
 
     def __init__(self, action_label: str, selected_sheets: list[dict],
                  filepath: str, parent=None, warning: str = ""):
@@ -36,6 +42,7 @@ class ConfirmDialog(QDialog):
         self._selected_sheets = selected_sheets
         self._warning = warning
         self._confirmed = False
+        self._is_import = action_label == "导入"
 
         self._setup_ui()
 
@@ -55,7 +62,9 @@ class ConfirmDialog(QDialog):
         if self._warning:
             warn_label = QLabel(self._warning)
             warn_label.setWordWrap(True)
-            warn_label.setStyleSheet(f"color: {WARNING}; font-weight: 600;")
+            warn_label.setStyleSheet(
+                f"color: {current_theme()['WARNING']}; font-weight: 600;"
+            )
             layout.addWidget(warn_label)
 
         # ── 表格（3列） ──
@@ -86,6 +95,17 @@ class ConfirmDialog(QDialog):
 
         layout.addWidget(self._table, 1)
 
+        # ── 并行导入 checkbox（仅导入模式显示；默认不勾，每次手动选） ──
+        if self._is_import:
+            self._parallel_box = QCheckBox(
+                "启用并行导入（多线程同时写入不同表，线程数见「设置」）"
+            )
+            self._parallel_box.setToolTip(
+                "每张表独立事务，并行导入会同时向多张表写入；"
+                "单张表仍保持串行写入。建议 4~8 线程，改线程数请去菜单「设置」。"
+            )
+            layout.addWidget(self._parallel_box)
+
         # ── 按钮 ──
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
@@ -100,6 +120,16 @@ class ConfirmDialog(QDialog):
         self._confirm_btn.clicked.connect(self._on_confirm)
         btn_layout.addWidget(self._confirm_btn)
         layout.addLayout(btn_layout)
+
+    def settings(self) -> dict:
+        """对外暴露当前配置。
+
+        返回:
+            {"parallel_enabled": bool}
+        """
+        if not self._is_import:
+            return {"parallel_enabled": False}
+        return {"parallel_enabled": self._parallel_box.isChecked()}
 
     def _on_confirm(self):
         self._confirmed = True

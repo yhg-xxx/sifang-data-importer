@@ -631,3 +631,98 @@ def save_dedup_settings(mode: str, audit_col_index: int) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# ── 全局应用设置（复用 dedup_settings KV 表，历史原因表名未改） ──
+
+DEFAULT_APP_SETTINGS = {
+    "parallel_workers": "4",     # 2~16，并行导入的 worker 线程数
+    "batch_size": "5000",        # 1000~50000，每次批量写入 SQL Server 的行数
+    "theme_mode": "system",      # "light" / "dark" / "system"
+}
+
+_VALID_THEME_MODES = ("light", "dark", "system")
+
+
+def get_app_settings() -> dict:
+    """读取全局应用设置，缺失时返回默认值。
+
+    返回 dict 已做类型修正：parallel_workers / batch_size 为 int 并收敛到合法范围，
+    theme_mode 为 str 并收敛到合法值。
+    """
+    conn = _get_conn()
+    try:
+        conn.execute(CREATE_DEDUP_SETTINGS)
+        rows = conn.execute(
+            "SELECT key, value FROM dedup_settings "
+            "WHERE key IN ('parallel_workers', 'batch_size', 'theme_mode')"
+        ).fetchall()
+        data = dict(DEFAULT_APP_SETTINGS)
+        for key, value in rows:
+            if key in data:
+                data[key] = value
+
+        # 类型修正 + 范围收敛
+        try:
+            workers = int(data["parallel_workers"])
+        except (TypeError, ValueError):
+            workers = int(DEFAULT_APP_SETTINGS["parallel_workers"])
+        data["parallel_workers"] = max(2, min(16, workers))
+
+        try:
+            batch = int(data["batch_size"])
+        except (TypeError, ValueError):
+            batch = int(DEFAULT_APP_SETTINGS["batch_size"])
+        data["batch_size"] = max(1000, min(50000, batch))
+
+        if data["theme_mode"] not in _VALID_THEME_MODES:
+            data["theme_mode"] = DEFAULT_APP_SETTINGS["theme_mode"]
+
+        return data
+    finally:
+        conn.close()
+
+
+def save_app_settings(
+    parallel_workers: int | None = None,
+    batch_size: int | None = None,
+    theme_mode: str | None = None,
+) -> None:
+    """保存全局应用设置（支持部分更新：只传要改的字段）。
+
+    值超界时自动收敛；theme_mode 非法值时回退默认。
+    """
+    conn = _get_conn()
+    try:
+        conn.execute(CREATE_DEDUP_SETTINGS)
+        updates = []
+        if parallel_workers is not None:
+            updates.append(("parallel_workers", str(max(2, min(16, int(parallel_workers))))))
+        if batch_size is not None:
+            updates.append(("batch_size", str(max(1000, min(50000, int(batch_size))))))
+        if theme_mode is not None:
+            if theme_mode not in _VALID_THEME_MODES:
+                theme_mode = DEFAULT_APP_SETTINGS["theme_mode"]
+            updates.append(("theme_mode", theme_mode))
+        if updates:
+            conn.executemany(
+                "INSERT OR REPLACE INTO dedup_settings (key, value) VALUES (?, ?)",
+                updates,
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def clean_deprecated_keys() -> None:
+    """清理废弃 key（parallel_enabled 已删除；mode 和 audit_col_index 仍在 dedup_settings）。
+    启动时可选调用一次，防膨胀。"""
+    conn = _get_conn()
+    try:
+        conn.execute(CREATE_DEDUP_SETTINGS)
+        conn.execute(
+            "DELETE FROM dedup_settings WHERE key IN ('parallel_enabled')"
+        )
+        conn.commit()
+    finally:
+        conn.close()

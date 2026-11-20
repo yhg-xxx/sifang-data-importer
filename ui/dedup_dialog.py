@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 
 from app.dedup import run_dedup
 from ui.base_task_dialog import BaseTaskDialog
-from ui.theme import DANGER, SUCCESS, WARNING
+from ui.theme import current_theme
 
 
 class DedupWorker(QThread):
@@ -126,7 +126,7 @@ class DedupDialog(BaseTaskDialog):
         if result.get("cancelled"):
             self._result_ok = False
             self._status_label.setText("已取消（未生成输出文件）")
-            self._status_label.setStyleSheet(f"color: {WARNING}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['WARNING']}; font-weight: bold;")
             pending = result.get("pending_sheets") or []
             if pending:
                 self._log_text.append("=" * 30)
@@ -135,7 +135,7 @@ class DedupDialog(BaseTaskDialog):
             self._result_ok = True
             deleted = result.get("total_deleted", 0)
             self._status_label.setText(f"去重完成！共删除 {deleted} 个重复行")
-            self._status_label.setStyleSheet(f"color: {SUCCESS}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['SUCCESS']}; font-weight: bold;")
             self._log_text.append("=" * 30)
             self._log_text.append(f"输出文件: {result.get('output_path', '')}")
             if result.get("duplicates_csv"):
@@ -143,7 +143,7 @@ class DedupDialog(BaseTaskDialog):
         else:
             self._result_ok = False
             self._status_label.setText("去重失败")
-            self._status_label.setStyleSheet(f"color: {DANGER}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['DANGER']}; font-weight: bold;")
             self._log_text.append("=" * 30)
             self._log_text.append(f"错误: {result.get('error', '')}")
 

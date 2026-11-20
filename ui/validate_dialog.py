@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from app.validator import validate_excel
 from ui.base_task_dialog import BaseTaskDialog
-from ui.theme import DANGER, SUCCESS
+from ui.theme import current_theme
 
 
 _REASON_LABELS = {
@@ -146,7 +146,7 @@ class ValidateDialog(BaseTaskDialog):
         if result["valid"]:
             self._result_ok = True
             self._status_label.setText("验证通过！所有数据符合约束。")
-            self._status_label.setStyleSheet(f"color: {SUCCESS}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['SUCCESS']}; font-weight: bold;")
             self._count_label.setText("未发现错误")
             return
 
@@ -154,7 +154,7 @@ class ValidateDialog(BaseTaskDialog):
             # 整体失败（文件被占用/损坏等），不是数据错误
             self._result_ok = False
             self._status_label.setText("验证失败")
-            self._status_label.setStyleSheet(f"color: {DANGER}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['DANGER']}; font-weight: bold;")
             self._count_label.setText(result["error"])
             return
 

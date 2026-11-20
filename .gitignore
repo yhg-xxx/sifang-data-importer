@@ -11,6 +11,10 @@ enterprise_info_*.sql
 .idea/
 .vscode/
 *.iml
+.workbuddy/
+
+# 第三方可执行文件（不进仓库）
+*.exe
 
 # 开发过程规划文档（非交付物）
 .trae/

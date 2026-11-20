@@ -10,7 +10,7 @@ from app.importer import build_failure_result, run_import
 from app import database, config as app_config
 from app.error_msgs import humanize_db_error
 from ui.base_task_dialog import BaseTaskDialog
-from ui.theme import DANGER, SUCCESS, WARNING
+from ui.theme import current_theme
 
 
 class ImportWorker(QThread):
@@ -22,14 +22,20 @@ class ImportWorker(QThread):
 
     def __init__(self, excel_path, schema: str = "dbo",
                  selected_sheets: list = None,
-                 db_params: dict | None = None, parent=None):
+                 db_params: dict | None = None,
+                 parallel_enabled: bool = False,
+                 parent=None):
         super().__init__(parent)
         self._excel_path = excel_path
         self._schema = schema
         self._selected_sheets = selected_sheets
         self._db_params = db_params or {}
+        self._parallel_enabled = parallel_enabled
 
     def run(self):
+        from app import local_db  # 工作线程内延迟 import，避免启动开销
+        settings = local_db.get_app_settings()
+
         def _progress_callback(current, total, message):
             self.progress.emit(current, total, message)
 
@@ -53,6 +59,10 @@ class ImportWorker(QThread):
                     conn, self._excel_path,
                     self._selected_sheets, self._schema,
                     _progress_callback,
+                    parallel=self._parallel_enabled,
+                    max_workers=settings["parallel_workers"],
+                    batch_size=settings["batch_size"],
+                    db_params=cfg,
                 )
             except Exception as e:
                 self.result_ready.emit(build_failure_result(
@@ -100,7 +110,9 @@ class ImportDialog(BaseTaskDialog):
 
     def __init__(self, excel_path, schema: str = "dbo",
                  selected_sheets: list = None,
-                 db_params: dict | None = None, parent=None):
+                 db_params: dict | None = None,
+                 parallel_enabled: bool = False,
+                 parent=None):
         super().__init__(parent)
         self.setWindowTitle("导入数据")
         self.setMinimumSize(520, 380)
@@ -109,6 +121,7 @@ class ImportDialog(BaseTaskDialog):
         self._schema = schema
         self._selected_sheets = selected_sheets
         self._db_params = db_params
+        self._parallel_enabled = parallel_enabled
         self._result = None
 
         # 单 sheet 导入（可能十几~二十万行）改用不确定进度，避免进度条长期卡在 0%
@@ -121,6 +134,7 @@ class ImportDialog(BaseTaskDialog):
         self._launch_worker(ImportWorker(
             self._excel_path, self._schema, self._selected_sheets,
             self._db_params,
+            self._parallel_enabled,
         ))
 
     def _add_extra_buttons(self, btn_layout):
@@ -154,7 +168,7 @@ class ImportDialog(BaseTaskDialog):
             self._status_label.setText(
                 f"导入完成！共 {len(result['tables'])} 张表，{total_rows} 行数据"
             )
-            self._status_label.setStyleSheet(f"color: {SUCCESS}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['SUCCESS']}; font-weight: bold;")
             self._log_text.append("=" * 30)
             self._log_text.append(f"导入成功（数据库实际行数: {total_rows}）")
         elif result.get("partial"):
@@ -164,7 +178,7 @@ class ImportDialog(BaseTaskDialog):
             self._status_label.setText(
                 f"导入完成：成功 {ok_count} 张（共 {total_rows} 行），失败 {len(failed)} 张"
             )
-            self._status_label.setStyleSheet(f"color: {WARNING}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['WARNING']}; font-weight: bold;")
             self._log_text.append("=" * 30)
             for table_name, info in failed.items():
                 sheet_name = info.get("sheet_name", "")
@@ -187,7 +201,7 @@ class ImportDialog(BaseTaskDialog):
         else:
             self._result_ok = False
             self._status_label.setText("导入失败")
-            self._status_label.setStyleSheet(f"color: {DANGER}; font-weight: bold;")
+            self._status_label.setStyleSheet(f"color: {current_theme()['DANGER']}; font-weight: bold;")
             self._log_text.append("=" * 30)
             self._log_text.append(f"错误: {humanize_db_error(result.get('error', ''))}")
             if result.get("tables"):
