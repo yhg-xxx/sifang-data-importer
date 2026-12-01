@@ -40,6 +40,26 @@ _BACKUP_SUFFIX = ".bak"
 _WAIT_EXIT_SECONDS = 60      # 接力脚本等待主进程退出的最长时间
 _HEALTH_TIMEOUT_SECONDS = 45  # 等待新版写入启动标记的最长时间，超时判定失败并回滚
 
+# PyInstaller onefile 私有环境变量。运行中的 onefile 程序会把这些变量传给
+# 它启动的所有子进程（PowerShell 再传给 Start-Process 拉起的新 exe）。
+# PyInstaller 6.10+ 的 bootloader 只要发现继承来的 _PYI_ARCHIVE_FILE 与自身
+# 路径相同，就把自己当成旧程序的 worker 子进程：跳过解压，直接去继承来的
+# _PYI_APPLICATION_HOME_DIR（旧 _MEI 目录）加载 python DLL。旧进程退出时该
+# 目录已被删除，于是新版本启动即报：
+#   Failed to load Python DLL '...\_MEIxxxxx\python313.dll'
+#   LoadLibrary: 找不到指定的模块
+# 所以启动接力脚本前必须剥离这些变量，并按官方文档设置
+# PYINSTALLER_RESET_ENVIRONMENT=1，让新进程按顶层进程重新解压。
+_PYI_PRIVATE_ENV_VARS = (
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "_MEIPASS",
+    "_MEIPASS2",
+)
+_PYI_RESET_ENV_VAR = "PYINSTALLER_RESET_ENVIRONMENT"
+
 
 class UpdateError(RuntimeError):
     """更新流程各阶段的统一异常类型，消息可直接展示给用户。"""
@@ -352,6 +372,19 @@ def stage_update(release: dict, progress_cb=None, log_cb=None) -> str:
 # PowerShell 接力替换
 # ═══════════════════════════════════════════════════
 
+def _relay_process_env() -> dict:
+    """构造接力脚本的干净环境，避免新版本被误判为旧程序的 worker 子进程。
+
+    见 _PYI_PRIVATE_ENV_VARS 注释：剥离 PyInstaller 私有变量，并显式设置
+    PYINSTALLER_RESET_ENVIRONMENT=1（PyInstaller 官方用于「重启自身」的机制）。
+    该环境会被 PowerShell 继承，再传给 Start-Process 拉起的新 exe。
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k not in _PYI_PRIVATE_ENV_VARS}
+    env[_PYI_RESET_ENV_VAR] = "1"
+    return env
+
+
 def _ps_quote(path: str) -> str:
     """把路径包成 PowerShell 单引号字面量（内部单引号双写转义）。"""
     return "'" + path.replace("'", "''") + "'"
@@ -496,5 +529,6 @@ def launch_relay(new_exe: str) -> str:
         ],
         creationflags=creation_flags,
         close_fds=True,
+        env=_relay_process_env(),
     )
     return script_path
