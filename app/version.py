@@ -7,4 +7,4 @@
 更新器通过 GitHub Release 的 tag_name 与此处版本比较决定是否提示升级。
 """
 
-__version__ = "1.0.4"
+__version__ = "1.0.5"

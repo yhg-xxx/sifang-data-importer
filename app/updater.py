@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from app.version import __version__
@@ -24,8 +25,8 @@ from app.version import __version__
 # ── GitHub 仓库坐标（公开仓库，匿名访问 Releases） ──
 GITHUB_OWNER = "yhg-xxx"
 GITHUB_REPO = "sifang-data-importer"
-API_LATEST = (
-    f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+RELEASES_LATEST_REDIRECT = (
+    f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 )
 RELEASES_PAGE = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
 
@@ -178,60 +179,80 @@ def _prepare_staging() -> str:
 def _http_request(url: str, timeout: int):
     req = urllib.request.Request(
         url,
-        headers={
-            "User-Agent": _USER_AGENT,          # GitHub API 强制要求 UA
-            "Accept": "application/vnd.github+json",
-        },
+        headers={"User-Agent": _USER_AGENT},
     )
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def check_latest_release() -> dict:
-    """查询 GitHub 最新 Release。
+def _resolve_latest_tag() -> str:
+    """通过 releases/latest 的网页重定向拿到最新 tag，不走 API。
 
-    /releases/latest 天然只返回非 draft、非 prerelease 的最新版本，
-    无需在客户端额外过滤预发布。
+    为什么不查 api.github.com：匿名请求限额只有 60 次/小时/IP。办公网内多台
+    机器共用一个出口 IP 时很容易被 403 限流，更新功能会整体失效。网页重定向
+    属于普通网页流量，不受该限额影响。
+    """
+    try:
+        with _http_request(RELEASES_LATEST_REDIRECT, _CHECK_TIMEOUT) as resp:
+            final_url = resp.geturl()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise UpdateError("仓库尚未发布任何正式版本。") from e
+        raise UpdateError(f"访问 GitHub 发布页失败（HTTP {e.code}），请稍后再试。") from e
+    except urllib.error.URLError as e:
+        raise UpdateError(f"无法连接 GitHub 检查更新：{e.reason}") from e
+    except OSError as e:
+        raise UpdateError(f"检查更新时网络异常：{e}") from e
+
+    match = re.search(r"/releases/tag/([^/?#]+)/?$", final_url)
+    if not match:
+        raise UpdateError(f"无法从 GitHub 返回地址中解析版本号：{final_url}")
+    return urllib.parse.unquote(match.group(1))
+
+
+def _release_asset_url(tag: str, filename: str) -> str:
+    return (f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
+            f"/releases/download/{tag}/{filename}")
+
+
+def _fetch_release_notes(tag: str) -> str:
+    """读取 Release 附带的 manifest.json 更新说明，失败返回空串。
+
+    属于可选增强：没有 manifest.json 的版本照样能更新，只是不展示更新内容。
+    """
+    try:
+        with _http_request(_release_asset_url(tag, "manifest.json"),
+                           _CHECK_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return (data.get("notes") or "").strip()
+    except Exception:
+        return ""
+
+
+def check_latest_release() -> dict:
+    """查询最新 Release（不依赖 GitHub API，避免匿名限流）。
+
+    资产名由发版流水线固定生成，因此下载地址可以直接拼出来：
+        sifang-importer-<version>.exe / .exe.sha256 / manifest.json
 
     返回:
         {"version": "1.2.3", "tag_name": "v1.2.3", "notes": str,
-         "html_url": str, "exe_url": str, "sha256_url": str,
-         "size": int}
+         "html_url": str, "exe_url": str, "sha256_url": str, "size": 0}
     """
-    try:
-        with _http_request(API_LATEST, _CHECK_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raise UpdateError(f"GitHub 接口返回错误（HTTP {e.code}），请稍后再试。") from e
-    except urllib.error.URLError as e:
-        raise UpdateError(f"无法连接 GitHub 检查更新：{e.reason}") from e
-    except (json.JSONDecodeError, OSError) as e:
-        raise UpdateError(f"更新信息解析失败：{e}") from e
+    tag = _resolve_latest_tag()
+    version = tag.lstrip("vV")
+    if not version:
+        raise UpdateError(f"Release 标签格式异常：{tag}")
 
-    tag_name = data.get("tag_name") or ""
-    if not tag_name:
-        raise UpdateError("Release 信息缺少 tag_name。")
-
-    exe_url = sha256_url = ""
-    size = 0
-    for asset in data.get("assets", []):
-        name = asset.get("name", "")
-        if name.endswith(".sha256"):
-            sha256_url = asset.get("browser_download_url", "")
-        elif name.endswith(".exe"):
-            exe_url = asset.get("browser_download_url", "")
-            size = int(asset.get("size", 0))
-
-    if not exe_url:
-        raise UpdateError("最新 Release 中未找到 exe 资产，请联系开发人员。")
+    exe_url = _release_asset_url(tag, f"sifang-importer-{version}.exe")
 
     return {
-        "version": tag_name.lstrip("vV"),
-        "tag_name": tag_name,
-        "notes": (data.get("body") or "").strip(),
-        "html_url": data.get("html_url") or RELEASES_PAGE,
+        "version": version,
+        "tag_name": tag,
+        "notes": _fetch_release_notes(tag),
+        "html_url": f"{RELEASES_PAGE}/tag/{tag}",
         "exe_url": exe_url,
-        "sha256_url": sha256_url,
-        "size": size,
+        "sha256_url": exe_url + ".sha256",
+        "size": 0,
     }
 
 
