@@ -223,7 +223,10 @@ def _fetch_release_notes(tag: str) -> str:
         with _http_request(_release_asset_url(tag, "manifest.json"),
                            _CHECK_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return (data.get("notes") or "").strip()
+        notes = data.get("notes")
+        if isinstance(notes, list):
+            return "\n".join(str(n).strip() for n in notes if str(n).strip())
+        return (notes or "").strip()
     except Exception:
         return ""
 

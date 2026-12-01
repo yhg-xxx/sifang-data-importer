@@ -56,7 +56,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $notes = (git for-each-ref "refs/tags/$tag" --format="%(contents)").Trim()
+          $notes = (git for-each-ref "refs/tags/$tag" --format="%(contents)" | Out-String).Trim()
           $manifest = [ordered]@{ version = $tag.TrimStart('v'); notes = $notes }
           $json = $manifest | ConvertTo-Json
           [IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "manifest.json"), $json)
