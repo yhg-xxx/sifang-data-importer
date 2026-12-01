@@ -181,6 +181,15 @@ def log_dedup(result: dict) -> None:
     _append_text(log_path, "\n".join(lines))
 
 
+def log_app_event(text: str) -> None:
+    """记录通用应用事件（如自动更新检查结果），带时间戳，永不抛异常。"""
+    from datetime import datetime
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    log_path = _get_log_path()
+    _rotate_if_needed(log_path)
+    _append_text(log_path, f"[{stamp}] {text}\n")
+
+
 def log_uncaught(detail: str) -> None:
     """记录未捕获异常文本（供全局 excepthook 兜底：无控制台的 windowed
     exe 与工作线程场景下，异常至少在日志中留痕）。"""

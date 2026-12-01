@@ -118,6 +118,10 @@ class MainWindow(QMainWindow):
         about_action.triggered.connect(self._show_about)
         menu_bar.addAction(about_action)
 
+        check_update_action = QAction("检查更新", self)
+        check_update_action.triggered.connect(self._check_update)
+        menu_bar.addAction(check_update_action)
+
         # ── 读取计时器 ──
         self._load_timer = QTimer(self)
         self._load_timer.setInterval(1000)
@@ -737,6 +741,11 @@ class MainWindow(QMainWindow):
         self._help_dlg.show()
         self._help_dlg.raise_()
         self._help_dlg.activateWindow()
+
+    def _check_update(self):
+        """菜单「检查更新」：手动触发更新检查与下载流程。"""
+        from ui.update_dialog import manual_check_update
+        manual_check_update(self)
 
     def _get_selected_sheets(self) -> list[dict]:
         """收集勾选的 sheet，通过 SQLite 映射查找对应表名。

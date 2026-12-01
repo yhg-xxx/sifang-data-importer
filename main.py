@@ -5,7 +5,7 @@ import threading
 import traceback
 
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget, QVBoxLayout, QLabel
-from PySide6.QtCore import QThread, Signal, QEventLoop
+from PySide6.QtCore import QThread, Signal, QEventLoop, QTimer
 
 from ui.connection_dialog import ConnectionDialog
 from ui.main_window import MainWindow
@@ -102,6 +102,15 @@ def _try_auto_connect_async(app: QApplication) -> tuple | None:
     return result_box.get("result")
 
 
+def _schedule_silent_check(window):
+    """主窗口显示后延迟触发静默更新检查；任何异常都不能影响主流程。"""
+    try:
+        from ui.update_dialog import start_silent_check
+        start_silent_check(window)
+    except Exception:
+        pass
+
+
 def _set_app_user_model_id():
     """给进程设置显式 AppUserModelID。
 
@@ -138,6 +147,13 @@ def main():
     # 清理废弃 key（历史遗留的 parallel_enabled 等）
     try:
         local_db.clean_deprecated_keys()
+    except Exception:
+        pass
+
+    # 清理上次自动更新遗留的暂存文件（%TEMP%\sifang-update）
+    try:
+        from app import updater
+        updater.cleanup_staging()
     except Exception:
         pass
 
@@ -204,6 +220,12 @@ def main():
         if tray_available:
             tray.show()
         window.show()
+
+        # 主窗口显示 2 秒后静默检查更新，避开启动阶段的连接/渲染高峰
+        if not silent_check_done["value"]:
+            silent_check_done["value"] = True
+            QTimer.singleShot(2000, lambda: _schedule_silent_check(window))
+
         app.exec()
 
         # 解除托盘与旧窗口的绑定：处理闭包引用着旧 window，
@@ -214,6 +236,9 @@ def main():
         # 此处不 tray.hide()：切换连接时下一轮还要 show，一隐一显会让托盘图标闪一下。
         # 真正的撤图标放在循环退出处（唯一真的不再需要托盘的时刻）。
         window.close()
+
+    # 静默更新检查每进程只跑一次（切换连接会重入 run_main_window）
+    silent_check_done = {"value": False}
 
     while True:
         payload = switch_result["payload"]

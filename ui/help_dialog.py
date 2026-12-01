@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QTextBrowser,
 )
 
+from app.version import __version__
 from ui.help_content import build_help_html
 
 # (胶囊文字, 正文锚点)
@@ -77,7 +78,7 @@ class HelpDialog(QDialog):
         layout.addWidget(self._browser, 1)
 
         # ── 底栏提示 ──
-        hint = QLabel("本说明随功能更新，实际以界面为准")
+        hint = QLabel(f"当前版本 v{__version__}　|　本说明随功能更新，实际以界面为准")
         hint.setProperty("secondary", True)
         layout.addWidget(hint)
 

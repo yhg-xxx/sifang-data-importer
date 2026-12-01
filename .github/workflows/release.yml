@@ -1,0 +1,62 @@
+# 自动发版流水线：推送 vX.Y.Z 标签 → Windows 打包 → 发布 GitHub Release
+#
+# 发版步骤（本地执行）：
+#   1. 修改 app/version.py 中的 __version__ 为 X.Y.Z 并提交
+#   2. git tag -a vX.Y.Z -m "release vX.Y.Z"
+#   3. git push origin vX.Y.Z
+# 之后本工作流自动完成打包、SHA256 校验文件生成与 Release 发布，
+# 客户端通过 /releases/latest 发现新版本并整包替换。
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # softprops/action-gh-release 创建 Release、上传资产所需
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: PyInstaller 打包
+        run: pyinstaller build.spec --noconfirm
+
+      - name: 重命名产物并生成 SHA256 旁车文件
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"          # 例：v1.2.3
+          $ver = $tag.TrimStart('v')               # 例：1.2.3
+          $assetName = "sifang-importer-$ver.exe"
+          Rename-Item -LiteralPath "dist/四方信息源入库.exe" -NewName $assetName
+          $exePath = Join-Path (Resolve-Path "dist") $assetName
+          $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLower()
+          # 标准旁车格式：<hash>  <文件名>；用 WriteAllText 避免 BOM 干扰客户端正则提取
+          [IO.File]::WriteAllText("$exePath.sha256", "$hash  $assetName`n")
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: 发布 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/sifang-importer-*.exe
+            dist/sifang-importer-*.exe.sha256
