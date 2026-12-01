@@ -36,8 +36,8 @@ _CHUNK = 64 * 1024          # 下载分块
 _STAGING_DIR_NAME = "sifang-update"
 _RELAY_SCRIPT_NAME = "relay_update.ps1"
 _BACKUP_SUFFIX = ".bak"
-_WAIT_EXIT_SECONDS = 60     # 接力脚本等待主进程退出的最长时间
-_HEALTH_CHECK_SECONDS = 4   # 新版启动后的存活观察期，秒退判定为启动失败并回滚
+_WAIT_EXIT_SECONDS = 60      # 接力脚本等待主进程退出的最长时间
+_HEALTH_TIMEOUT_SECONDS = 45  # 等待新版写入启动标记的最长时间，超时判定失败并回滚
 
 
 class UpdateError(RuntimeError):
@@ -122,6 +122,45 @@ def cleanup_staging() -> None:
     path = staging_dir()
     if os.path.isdir(path):
         shutil.rmtree(path, ignore_errors=True)
+
+
+# ═══════════════════════════════════════════════════
+# 启动成功确认（供接力脚本判定"新版真的起来了"）
+# ═══════════════════════════════════════════════════
+
+def launch_flag_path() -> str:
+    """启动成功标记文件路径。
+
+    放在 %TEMP% 根目录而不是暂存目录内：接力脚本结束时会整体删除暂存目录，
+    标记必须独立存在，供脚本判断新版本是否完成启动。
+    """
+    return os.path.join(tempfile.gettempdir(), "sifang-update-ok.flag")
+
+
+def mark_launch_success() -> None:
+    """新进程启动后写标记，接力脚本据此确认更新成功。
+
+    只有真正跑起来、执行到这里的进程才会写，因此可区分
+    「启动成功」与「弹出 DLL 加载错误框但进程仍存活」两种情况。
+    """
+    with open(launch_flag_path(), "w", encoding="utf-8") as f:
+        f.write(f"{__version__} {os.getpid()}")
+
+
+def cleanup_stale_backup() -> None:
+    """清理上一次更新遗留的 <exe>.bak。
+
+    能执行到这里说明当前 exe 已经正常启动，旧的备份已无保留价值。
+    删除失败（文件被占用等）静默忽略。
+    """
+    if not is_frozen():
+        return
+    bak = sys.executable + _BACKUP_SUFFIX
+    if os.path.isfile(bak):
+        try:
+            os.remove(bak)
+        except OSError:
+            pass
 
 
 def _prepare_staging() -> str:
@@ -294,18 +333,32 @@ def _ps_quote(path: str) -> str:
     return "'" + path.replace("'", "''") + "'"
 
 
-def _build_relay_script(new_exe: str) -> str:
+def _build_relay_script(
+    new_exe: str,
+    target_exe: str | None = None,
+    target_pid: int | None = None,
+    wait_exit_seconds: int = _WAIT_EXIT_SECONDS,
+    health_timeout_seconds: int = _HEALTH_TIMEOUT_SECONDS,
+) -> str:
     """生成接力脚本内容。
 
     流程：等主进程退出 → 旧 exe 改名 .bak → 新 exe 归位 → 启动新版
-         → 存活观察：成功删 .bak，秒退则回滚旧版并重启
+         → 等待新版写入启动标记：成功则删 .bak，失败则杀进程、还原旧版并重启
+
+    用「启动标记」而不是「进程是否存活」判定成功：新版若弹出运行时错误框
+    （如 Failed to load Python DLL），进程依然存活，只看存活会误判成功并删掉
+    备份，程序就此彻底不可用。
+
+    target_exe / target_pid 可显式传入，以便脱离打包环境做端到端测试。
+
     注意：脚本文件必须以 UTF-8 BOM 保存，否则 Windows PowerShell 5.1
     会按 ANSI 代码页解析，中文路径（四方信息源入库.exe）会乱码。
     """
-    target_exe = sys.executable
+    target_exe = target_exe or sys.executable
     exe_dir = os.path.dirname(target_exe)
     bak_path = target_exe + _BACKUP_SUFFIX
-    pid = os.getpid()
+    pid = target_pid if target_pid is not None else os.getpid()
+    flag_path = launch_flag_path()
 
     return f"""# 四方信息源入库 - 自动更新接力脚本（由程序自动生成，可删除）
 $ErrorActionPreference = 'Stop'
@@ -315,11 +368,12 @@ $newExe    = {_ps_quote(new_exe)}
 $bakPath   = {_ps_quote(bak_path)}
 $targetPid = {pid}
 $stagingDir = {_ps_quote(staging_dir())}
+$flagPath   = {_ps_quote(flag_path)}
 
 function Write-Step($msg) {{ Write-Output $msg }}
 
-# 1. 等待主进程退出（最长 {_WAIT_EXIT_SECONDS} 秒）
-$deadline = (Get-Date).AddSeconds({_WAIT_EXIT_SECONDS})
+# 1. 等待主进程退出（最长 {wait_exit_seconds} 秒）
+$deadline = (Get-Date).AddSeconds({wait_exit_seconds})
 while ((Get-Process -Id $targetPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{
     Start-Sleep -Milliseconds 300
 }}
@@ -331,34 +385,60 @@ Start-Sleep -Milliseconds 500
 
 # 2. 清理历史备份，旧 exe 改名 .bak（Windows 允许重命名刚退出的 exe）
 if (Test-Path -LiteralPath $bakPath) {{
-    Remove-Item -LiteralPath $bakPath -Force
+    Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue
 }}
 Rename-Item -LiteralPath $targetExe -NewName ([System.IO.Path]::GetFileName($bakPath))
 
+$started = $null
 try {{
     # 3. 新 exe 归位（保持原文件名，业务人员桌面快捷方式不受影响）
     Move-Item -LiteralPath $newExe -Destination $targetExe
 
-    # 4. 拉起新版，工作目录设为程序目录
-    $proc = Start-Process -FilePath $targetExe -WorkingDirectory $exeDir
-    Start-Sleep -Seconds {_HEALTH_CHECK_SECONDS}
+    # 4. 拉起新版，工作目录设为程序目录。必须 -PassThru 才能拿到进程对象
+    Remove-Item -LiteralPath $flagPath -Force -ErrorAction SilentlyContinue
+    $started = Start-Process -FilePath $targetExe -WorkingDirectory $exeDir -PassThru
+    Write-Step ('已启动新版本，PID=' + $started.Id + '，等待启动确认…')
 
-    $alive = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
-    if ($alive -and ((& {{ try {{ $alive.Path }} catch {{ '' }} }}) -eq $targetExe)) {{
-        # 5a. 新版存活：删除备份，清理暂存目录
-        Write-Step '新版本启动成功，清理旧版本。'
-        Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue
-    }} else {{
-        throw '新版本启动后立即退出，触发回滚。'
+    # 5. 等新版写出启动标记（最长 {health_timeout_seconds} 秒）
+    $ok = $false
+    $limit = (Get-Date).AddSeconds({health_timeout_seconds})
+    while ((Get-Date) -lt $limit) {{
+        if (Test-Path -LiteralPath $flagPath) {{ $ok = $true; break }}
+        if (-not (Get-Process -Id $started.Id -ErrorAction SilentlyContinue)) {{
+            Write-Step '新版本进程已退出，等待启动标记失败。'
+            break
+        }}
+        Start-Sleep -Milliseconds 500
     }}
+
+    if (-not $ok) {{ throw '新版本未能在限定时间内完成启动确认。' }}
+
+    Write-Step '新版本启动确认成功，清理旧版本备份。'
+    Remove-Item -LiteralPath $bakPath -Force -ErrorAction SilentlyContinue
 }} catch {{
-    # 5b. 回滚：删掉损坏的新 exe，.bak 改回原名并重启旧版
+    # 6. 回滚：杀残留进程 → 删掉坏的新 exe（等待锁释放）→ .bak 改回原名并重启
     Write-Step ('更新失败，正在回滚：' + $_.Exception.Message)
-    if (Test-Path -LiteralPath $targetExe) {{
-        Remove-Item -LiteralPath $targetExe -Force
+    if ($started -ne $null) {{
+        Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 800
     }}
-    Rename-Item -LiteralPath $bakPath -NewName ([System.IO.Path]::GetFileName($targetExe))
-    Start-Process -FilePath $targetExe -WorkingDirectory $exeDir
+    for ($i = 0; $i -lt 15; $i++) {{
+        try {{
+            if (Test-Path -LiteralPath $targetExe) {{
+                Remove-Item -LiteralPath $targetExe -Force -ErrorAction Stop
+            }}
+            break
+        }} catch {{
+            Start-Sleep -Milliseconds 500
+        }}
+    }}
+    if (Test-Path -LiteralPath $bakPath) {{
+        Rename-Item -LiteralPath $bakPath -NewName ([System.IO.Path]::GetFileName($targetExe))
+        Start-Process -FilePath $targetExe -WorkingDirectory $exeDir
+        Write-Step '已恢复旧版本。'
+    }} else {{
+        Write-Step '备份文件缺失，无法自动恢复，请手动重新安装。'
+    }}
 }} finally {{
     # 脚本自身在暂存目录中；解析完成后文件不锁定，可整体清理
     Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue

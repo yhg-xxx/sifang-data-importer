@@ -151,9 +151,12 @@ def main():
     except Exception:
         pass
 
-    # 清理上次自动更新遗留的暂存文件（%TEMP%\\sifang-update）
+    # 自动更新收尾：先写启动成功标记（接力脚本据此确认新版本真的起来了），
+    # 再清理上一次更新残留的 .bak 与暂存文件
     try:
         from app import updater
+        updater.mark_launch_success()
+        updater.cleanup_stale_backup()
         updater.cleanup_staging()
     except Exception:
         pass
