@@ -79,7 +79,11 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    # 关闭 UPX 压缩：PyInstaller onefile 把 python313.dll 等用 UPX 加壳后，
+    # Windows Defender 会把解压出的 dll 误报为 Trojan:Win32/Zpevdo.B 并删除，
+    # 导致启动时报 "Failed to load Python DLL / 找不到指定的模块"。关掉 UPX
+    # 可显著降低该误报（exe 体积略增，但消除了更新时的启动失败）。
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
