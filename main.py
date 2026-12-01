@@ -9,6 +9,7 @@ from PySide6.QtCore import QThread, Signal, QEventLoop, QTimer
 
 from ui.connection_dialog import ConnectionDialog
 from ui.main_window import MainWindow
+from ui.background import BackgroundManager
 from ui.theme import apply_theme, ThemeWatcher
 from ui.tray import TrayController
 
@@ -150,7 +151,7 @@ def main():
     except Exception:
         pass
 
-    # 清理上次自动更新遗留的暂存文件（%TEMP%\sifang-update）
+    # 清理上次自动更新遗留的暂存文件（%TEMP%\\sifang-update）
     try:
         from app import updater
         updater.cleanup_staging()
@@ -159,11 +160,21 @@ def main():
 
     # ── 应用主题（读设置 + 启动系统主题 watcher） ──
     app_settings = local_db.get_app_settings()
+
+    # theme.py 内部 apply_theme 已经解耦：只管全局纯净 QSS；
+    # 背景图由 BackgroundManager 单独给 MainWindow 追加局部 stylesheet
     apply_theme(app, app_settings["theme_mode"])
+
+    # 背景图管理器：attach 到 app（接管事件过滤），加载存储的背景
+    bg_mgr = BackgroundManager.instance()
+    bg_mgr.attach(app)
+    bg_mgr.load_from_settings(app_settings)
 
     theme_watcher = None
     if app_settings["theme_mode"] == "system":
         theme_watcher = ThemeWatcher()
+        # apply_theme 解耦了 background_enabled：theme.py 内部会自动通知
+        # BackgroundManager.on_theme_changed() 更新 MainWindow 局部 stylesheet
         theme_watcher.theme_changed.connect(
             lambda _: apply_theme(app, "system")
         )

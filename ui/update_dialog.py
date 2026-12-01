@@ -194,10 +194,8 @@ class UpdateAvailableDialog(QDialog):
         layout.addLayout(btn_layout)
 
     def _on_update(self):
-        busy, reason = is_busy(self.parent())
-        if busy:
-            toast.warning(self, reason)
-            return
+        # 本对话框自身就是模态框，任务忙碌检查必须在关闭它之后再做，
+        # 否则 activeModalWidget 会命中自己，导致永远无法进入下载流程。
         self.accept()
 
 
@@ -375,6 +373,11 @@ def manual_check_update(window) -> None:
         avail.deleteLater()
         return
     avail.deleteLater()
+
+    busy, reason = is_busy(window)
+    if busy:
+        toast.info(window, reason)
+        return
 
     progress = UpdateProgressDialog(data, window)
     progress.exec()

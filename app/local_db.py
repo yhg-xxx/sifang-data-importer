@@ -639,9 +639,86 @@ DEFAULT_APP_SETTINGS = {
     "parallel_workers": "4",     # 2~16，并行导入的 worker 线程数
     "batch_size": "5000",        # 1000~50000，每次批量写入 SQL Server 的行数
     "theme_mode": "system",      # "light" / "dark" / "system"
+    "bg_image_path": "",         # 背景图相对路径（空 = 关闭背景），相对于应用目录
+    "bg_overlay_strength": "40", # 蒙层强度 0~80（%）
 }
 
 _VALID_THEME_MODES = ("light", "dark", "system")
+_VALID_BG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+_MAX_IMG_BYTES = 20 * 1024 * 1024   # 20MB
+_MAX_IMG_EDGE = 2560                 # 最长边超过此值自动压缩
+
+# ← backgrounds/ 目录结构 ←
+def get_backgrounds_dir() -> str:
+    """返回 backgrounds 目录路径（不存在则创建）。"""
+    bg_dir = os.path.join(_get_db_dir(), "backgrounds")
+    os.makedirs(bg_dir, exist_ok=True)
+    return bg_dir
+
+
+def save_background_image(src_path: str) -> str:
+    """把用户选中的图片复制到 backgrounds/，返回应用内相对路径（backgrounds/xxx.png）。
+
+    校验：扩展名、文件大小；最长边超 _MAX_IMG_EDGE 自动用 Pillow 等比压缩。
+    目标文件名用「时间戳 + 原始扩展名」避免冲突。
+    调用方负责把返回值写入 dedup_settings 的 bg_image_path。
+    """
+    from PIL import Image as PILImage
+
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"图片不存在：{src_path}")
+
+    ext = os.path.splitext(src_path)[1].lower()
+    if ext not in _VALID_BG_EXT:
+        raise ValueError(f"不支持的图片格式：{ext}（支持 {_VALID_BG_EXT}）")
+
+    if os.path.getsize(src_path) > _MAX_IMG_BYTES:
+        raise ValueError(f"图片过大（>20MB），请换一张更小的")
+
+    # 生成目标文件名：时间戳 + 原扩展名
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    dst_name = f"bg_{ts}{ext}"
+    bg_dir = get_backgrounds_dir()
+    dst = os.path.join(bg_dir, dst_name)
+
+    # 读取并按需压缩
+    with PILImage.open(src_path) as img:
+        w, h = img.size
+        if max(w, h) > _MAX_IMG_EDGE:
+            # 等比缩放到最长边正好 _MAX_IMG_EDGE
+            scale = _MAX_IMG_EDGE / max(w, h)
+            new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+            img = img.resize(new_size, PILImage.LANCZOS)
+        # 转 RGB 避免 JPEG 保存时因模式报错；非 JPEG 保留原格式
+        if ext in (".jpg", ".jpeg") and img.mode != "RGB":
+            img = img.convert("RGB")
+        elif ext == ".webp" and img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGBA")
+        img.save(dst, quality=90)
+
+    return f"backgrounds/{dst_name}"
+
+
+def resolve_bg_path(rel_path: str) -> str | None:
+    """把 db 里存的相对路径解析成绝对路径；文件不存在返回 None。"""
+    if not rel_path:
+        return None
+    abs_path = os.path.join(_get_db_dir(), rel_path.replace("/", os.sep))
+    if os.path.isfile(abs_path):
+        return abs_path
+    return None
+
+
+def delete_background_image(rel_path: str) -> None:
+    """删除 backgrounds/ 下的背景图文件。静默失败（文件已不存在）。"""
+    if not rel_path:
+        return
+    abs_path = resolve_bg_path(rel_path)
+    if abs_path and os.path.isfile(abs_path):
+        try:
+            os.remove(abs_path)
+        except OSError:
+            pass
 
 
 def get_app_settings() -> dict:
@@ -655,7 +732,8 @@ def get_app_settings() -> dict:
         conn.execute(CREATE_DEDUP_SETTINGS)
         rows = conn.execute(
             "SELECT key, value FROM dedup_settings "
-            "WHERE key IN ('parallel_workers', 'batch_size', 'theme_mode')"
+            "WHERE key IN ('parallel_workers', 'batch_size', 'theme_mode', "
+            "'bg_image_path', 'bg_overlay_strength')"
         ).fetchall()
         data = dict(DEFAULT_APP_SETTINGS)
         for key, value in rows:
@@ -678,6 +756,16 @@ def get_app_settings() -> dict:
         if data["theme_mode"] not in _VALID_THEME_MODES:
             data["theme_mode"] = DEFAULT_APP_SETTINGS["theme_mode"]
 
+        # 背景图路径：非法字符号收敛
+        data["bg_image_path"] = (data.get("bg_image_path") or "").strip()
+
+        # 蒙层强度：0~80 整数
+        try:
+            overlay = int(data["bg_overlay_strength"])
+        except (TypeError, ValueError):
+            overlay = int(DEFAULT_APP_SETTINGS["bg_overlay_strength"])
+        data["bg_overlay_strength"] = max(0, min(80, overlay))
+
         return data
     finally:
         conn.close()
@@ -687,10 +775,13 @@ def save_app_settings(
     parallel_workers: int | None = None,
     batch_size: int | None = None,
     theme_mode: str | None = None,
+    bg_image_path: str | None = None,
+    bg_overlay_strength: int | None = None,
 ) -> None:
     """保存全局应用设置（支持部分更新：只传要改的字段）。
 
     值超界时自动收敛；theme_mode 非法值时回退默认。
+    bg_image_path 存的是应用内相对路径（backgrounds/xxx.png）或空字符串。
     """
     conn = _get_conn()
     try:
@@ -704,6 +795,11 @@ def save_app_settings(
             if theme_mode not in _VALID_THEME_MODES:
                 theme_mode = DEFAULT_APP_SETTINGS["theme_mode"]
             updates.append(("theme_mode", theme_mode))
+        if bg_image_path is not None:
+            updates.append(("bg_image_path", bg_image_path.strip()))
+        if bg_overlay_strength is not None:
+            updates.append(("bg_overlay_strength",
+                            str(max(0, min(80, int(bg_overlay_strength))))))
         if updates:
             conn.executemany(
                 "INSERT OR REPLACE INTO dedup_settings (key, value) VALUES (?, ?)",

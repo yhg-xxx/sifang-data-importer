@@ -383,6 +383,54 @@ QGroupBox::title {
     padding: 0 8px;
     color: $PRIMARY;
 }
+
+/* ── 胶囊 RadioButton（设置对话框主题选择） ── */
+QRadioButton#capsule {
+    min-height: 32px;
+    padding: 6px 20px;
+    border-radius: 16px;
+    border: 1px solid $BORDER_INPUT;
+    background-color: transparent;
+    color: $TEXT_SECONDARY;
+    font-weight: 500;
+}
+QRadioButton#capsule:hover {
+    border-color: $PRIMARY;
+    color: $TEXT;
+}
+QRadioButton#capsule:checked {
+    background-color: $PRIMARY;
+    border-color: $PRIMARY;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+QRadioButton#capsule:disabled {
+    border-color: $DISABLED_BORDER;
+    color: $DISABLED_TEXT;
+}
+QRadioButton#capsule::indicator { width: 0; height: 0; }
+
+/* ── 水平 QSlider（蒙层强度） ── */
+QSlider::groove:horizontal {
+    height: 4px;
+    background: $BORDER_INPUT;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: $PRIMARY;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: $PRIMARY;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+    border: 2px solid #FFFFFF;
+}
+QSlider::handle:horizontal:hover {
+    background: $PRIMARY_HOVER;
+}
 """
 
 # ── 模块级缓存 ──
@@ -427,11 +475,17 @@ def current_theme() -> dict:
     return COLOR_PALETTES.get(name, COLOR_PALETTES["light"])
 
 
+def current_palette_name() -> str:
+    """返回当前实际生效的色板名 'light' / 'dark'（运行时主题解析结果）。"""
+    return _current_palette_name or "light"
+
+
 def apply_theme(app, theme_mode: str = "system") -> None:
     """对 QApplication 应用主题：解析 system → light/dark，设置 QPalette + QSS。
 
-    运行时可重复调用：QApplication.setStyleSheet 会自动对所有窗口重新应用样式，
-    无需手动刷新子窗口。
+    运行时可重复调用；全局只设纯净主题（卡片完全不透明）。背景图管理器若开启，
+    会单独给 MainWindow 追加局部 stylesheet（让顶层 transparent、卡片半透明），
+    与此处解耦。主题切换后 BackgroundManager.on_theme_changed() 会被调用。
     """
     global _current_palette_name
 
@@ -454,6 +508,13 @@ def apply_theme(app, theme_mode: str = "system") -> None:
     app.setPalette(qt_palette)
 
     app.setStyleSheet(build_qss(palette_name))
+
+    # 通知背景管理器：主题明暗变了，蒙层颜色和局部卡片 rgba 要刷新
+    try:
+        from ui.background import BackgroundManager
+        BackgroundManager.instance().on_theme_changed()
+    except Exception:
+        pass
 
 
 class ThemeWatcher(QThread):

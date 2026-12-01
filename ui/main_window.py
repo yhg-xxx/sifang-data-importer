@@ -34,6 +34,7 @@ from ui.sheet_directory_dialog import SheetDirectoryDialog
 from ui.column_mapping_dialog import ColumnMappingDialog
 from ui.toast import toast
 from ui.confirm_dialog import ConfirmDialog
+from ui.background import BackgroundManager
 from ui.theme import current_theme
 
 
@@ -90,6 +91,9 @@ class MainWindow(QMainWindow):
 
         self._setup_ui()
         self._setup_status_bar()
+
+        # 注册为背景图的唯一目标窗口；BackgroundManager 会在 closeEvent accept 前清理
+        BackgroundManager.instance().set_target_window(self)
 
     def _setup_ui(self):
         # ── 菜单栏 ──
@@ -296,6 +300,7 @@ class MainWindow(QMainWindow):
             box.exec()
             clicked = box.clickedButton()
             if clicked is btn_exit:
+                BackgroundManager.instance().set_target_window(None)
                 event.accept()
                 return
             if clicked is btn_tray:
@@ -305,6 +310,9 @@ class MainWindow(QMainWindow):
                 return
             event.ignore()   # 取消（按钮 / Esc / 点弹窗 ✕）：窗口保持打开
             return
+
+        # 非托盘模式 / _force_close=True：直接关窗
+        BackgroundManager.instance().set_target_window(None)
         super().closeEvent(event)
 
     def _switch_connection(self):
