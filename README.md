@@ -1,126 +1,173 @@
-# 四方信息源入库
+# 四方信息源入库 · sifang-data-importer
 
-> 将 Excel 文件中 40+ 个 Sheet（当前 46 个）的数据批量导入 SQL Server 的桌面工具。
+> 把 Excel 中 46 个 Sheet、340 万+ 行数据，可靠地全量导入 SQL Server 的 Windows 桌面工具。
 
-## 功能简介
+[![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![PySide6](https://img.shields.io/badge/PySide6-6.11-41CD52?style=flat-square&logo=qt&logoColor=white)](https://doc.qt.io/qtforpython/)
+[![python-calamine](https://img.shields.io/badge/python--calamine-0.8.2-0F766E?style=flat-square)](https://pypi.org/project/python-calamine/)
+[![pyodbc](https://img.shields.io/badge/pyodbc-5.3-4479A1?style=flat-square)](https://pypi.org/project/pyodbc/)
+[![SQL Server](https://img.shields.io/badge/SQL%20Server-CC2927?style=flat-square&logo=microsoftsqlserver&logoColor=white)](https://www.microsoft.com/sql-server)
+[![Windows](https://img.shields.io/badge/Windows-10%2F11-0078D4?style=flat-square&logo=windows&logoColor=white)](https://www.microsoft.com/windows)
+[![Release](https://img.shields.io/github/v/release/yhg-xxx/sifang-data-importer?style=flat-square&label=release&color=2F81F7)](https://github.com/yhg-xxx/sifang-data-importer/releases)
 
-- **数据库连接管理**：启动时自动尝试上次使用的连接，失败则打开「数据库连接管理」；可保存多条连接、新增 / 删除、测试连接（后台线程 + 遮罩提示，不阻塞界面）
-- **秒级读取 Sheet 名**：选择 `.xlsx` 后由 zipfile 解析 `xl/workbook.xml`，读取期间界面不阻塞
-- **勾选与映射**：Sheet 概览默认全选，支持 Shift 区间勾选；按本地 `sheet_names` 映射写入 `enterprise_info_001~046`
-- **数据去重（可选，每周例行）**：按 Sheet 内 / 全局两种模式，判重列可选（默认 D 企业名称）；同一企业保留录入时间最早的行；输出全格式保真副本 + 重复清单 CSV
-- **批量导入**：每批行数可配置（默认 5000）、`fast_executemany`；逐表独立事务，可选多线程并行导入（线程数可配置），先 DELETE 清空目标表再插入
-- **导入设置面板**：菜单栏「设置」统一管理并行线程数、批次大小、主题外观；下次导入自动读取最新配置
-- **失败自动跳过**：某表导入失败仅回滚该表并继续后续表；仅连接级错误中止整个流程
-- **错误名单**：有失败表时自动生成「汇总 + 明细」双 Sheet xlsx，定位到 Sheet、Excel 行号、列名、当前值、问题描述
-- **失败表记忆与一键补录**：失败状态按表名持久化，概览中标红；加载新文件时提示「只勾选上次失败的 Sheet」
-- **可选离线验证**：「验证数据」校验 NOT NULL、字段长度、日期格式，不写库，用于排查疑难
-- **导入内建预检**：NOT NULL / 日期 / 长度在导入时即拦截，批量插入失败自动逐行诊断
-- **错误中文化**：ODBC / SQL Server 原始报错翻译为可读中文
-- **配套能力**：列映射只读查看、Sheet名-表映射可编辑（支持筛选与批量替换）、系统托盘、Toast 轻提示、三主题切换（亮色/暗色/跟随系统，运行时实时生效）、日志 1MB 轮转、可打包为单文件 exe
+## 为什么做它
+
+每周，业务组会产出一份包含 46 个 Sheet 的 Excel，合计 340 万行以上。每个 Sheet 结构相同、对应 SQL Server 中的一张表，需要全量覆盖入库。
+
+这条流程原先靠人工和一次性脚本完成，问题集中在三处：
+
+- **格式容易丢**：去重时另存为，样式、条件格式、超链接、合并单元格经常被破坏；
+- **失败代价高**：某一张表导入失败，整批数据都要重来；
+- **错误难定位**：几百万行里找一条脏数据，只能靠肉眼和 Excel 筛选。
+
+这个工具把整条链路收敛成一个桌面应用：**选择文件 → 可选去重 → 校验 → 逐表导入 → 自动生成错误名单 → 修正后只补录失败表**。业务同事不需要懂 SQL，也不需要安装 Python。
+
+## 界面预览
+
+| 主窗口 | 导入结果 |
+|---|---|
+| ![主窗口](docs/screenshots/main-window.png) | ![导入结果](docs/screenshots/import-result.png) |
+
+| 错误名单 | 去重结果 |
+|---|---|
+| ![错误名单](docs/screenshots/error-list.png) | ![去重结果](docs/screenshots/dedup-result.png) |
+
+> 截图中的企业名称、负责人姓名与服务器信息均已打码。
+
+## 核心亮点
+
+### 340 万行，全量导入 110–210 秒
+
+- 读取用 `python-calamine`（Rust 解析器）流式分批，不把整张表读进内存；
+- 写入用 `pyodbc` 的 `fast_executemany`，默认每批 5000 行、4 个并行 worker；
+- 表存在性检查、导入后的实际行数统计都合并成单条批量 SQL，减少网络往返；
+- 真实业务日志中，42 张表全量导入耗时 **110–210 秒**。
+
+### 去重不破坏 Excel 的任何格式
+
+去重没有用「读出来再另存为新工作簿」的做法，而是直接对 xlsx 包做 **XML 手术**：
+
+- 输出文件 = 源 zip 逐条目复制，只重写勾选 Sheet 的 worksheet XML；
+- 删掉重复行后紧凑重排行号，同时修正 `dimension`、自动筛选、合并单元格、数据验证区域、超链接引用；
+- 单元格样式、条件格式、列宽、保护状态原样保留，未勾选的 Sheet 按字节搬运；
+- 378 万行全局去重、删除 8.4 万条重复，耗时约 **8 分半**，并输出可对照的重复清单 CSV。
+
+### 失败只影响那一张表
+
+- 每张表独立事务：`BEGIN → DELETE → 批量预检 + INSERT → COMMIT`；
+- 某张表失败只回滚该表并继续导入后续表，只有连接级错误才中止整个流程；
+- 有失败表时自动生成「汇总 + 明细」双 Sheet 的错误名单，定位到 Sheet、Excel 行号、列名、当前值和问题描述；
+- 失败状态按表名持久化，主窗口标红；业务修正后重新选文件，可一键「只勾选上次失败的 Sheet」补录。
+
+## 功能特性
+
+**读取与勾选**
+
+- 用 `zipfile` 直接解析 `xl/workbook.xml` 读取 Sheet 名，不加载任何单元格，选完文件秒级出列表；
+- Sheet 概览默认全选，支持 Shift 区间勾选，显示最后导入时间与失败红标；
+- 导入前拦截「Sheet 无映射」和「多个 Sheet 映射到同一张表」两类冲突。
+
+**数据去重**
+
+- 支持「按 Sheet 内去重 / 全局去重」两种模式，判重列自选，默认 D 列企业名称；
+- 判重键统一去首尾空白并全角转半角；空键、录入时间无法解析的行不参与判重、原样保留；
+- 同一企业保留录入时间最早的一行；输出永不覆盖已有文件，中途取消作废整个输出。
+
+**批量导入**
+
+- 支持多套数据库连接，启动时自动尝试上次使用的连接；连接失败才进入管理界面；
+- 可指定 Schema，所有 SQL 带 schema 前缀并转义标识符；
+- 导入时内建 NOT NULL、日期格式、字段长度预检，批量插入失败自动降级逐行诊断；
+- 登录超时 10 秒、查询超时 300 秒，避免目标表被锁时永久阻塞；
+- ODBC / SQL Server 原始报错翻译为可读中文。
+
+**错误处理与补录**
+
+- 「汇总」页按负责人统计错误行数与连续行区间，可直接复制进群催办；
+- 「明细」页逐行列出错误，支持筛选；
+- 另提供可选的离线「验证数据」功能，不写库，用于导入前抽查。
+
+**桌面体验**
+
+- 亮色 / 暗色 / 跟随系统三主题，运行时实时切换；主窗口支持自定义背景图与蒙层强度；
+- 系统托盘驻留，任务运行中拒绝退出；顶部非阻塞 Toast 轻提示；
+- 导入 / 去重日志超过 1 MB 自动轮转，多实例写入加文件锁；
+- PyInstaller 打包为单文件 exe，最终用户无需安装 Python；
+- 内置 GitHub Releases 自动更新：SHA256 校验、PowerShell 接力替换、失败自动回滚；推送 tag 后由 GitHub Actions 完成打包发版。
 
 ## 技术栈
 
-| 层 | 技术 |
-|---|---|
-| 语言 | Python 3.13+（当前开发环境 3.13.2） |
-| 桌面 GUI | PySide6 6.11.1 |
-| Excel 读取 | python-calamine 0.8.2（数据）+ zipfile（Sheet 名与 XML 条目） |
-| Excel 写出 | 去重：XML 手术（全格式保真）；错误名单：xlsxwriter 3.2.9 |
-| 远程数据库 | pyodbc 5.3.0（SQL Server，ODBC Driver 17） |
-| 本地数据库 | SQLite（sqlite3 标准库） |
-| 打包 | PyInstaller 6.21.0 |
+| 层 | 技术 | 说明 |
+|---|---|---|
+| 语言 | Python 3.13 | 开发与打包统一版本 |
+| 桌面 GUI | PySide6 6.11 | Qt for Python |
+| Excel 读取 | python-calamine 0.8.2 | Rust 解析器，流式分批读取 |
+| Excel 包解析 | zipfile + ElementTree | 读取 Sheet 名、定位 XML 条目 |
+| Excel 写出 | XML 手术 + xlsxwriter 3.2.9 | 去重输出全格式保真；错误名单生成 |
+| 远程数据库 | pyodbc 5.3 | SQL Server，自动探测 ODBC Driver 11/13/17/18 |
+| 本地存储 | SQLite（标准库） | 连接配置、Sheet 映射、列映射、应用设置 |
+| 打包分发 | PyInstaller 6.21 | 单文件 exe |
+| 发版 | GitHub Actions | tag 触发 Windows 打包与 Release 发布 |
 
-## 目录结构
+> Excel 读取链路不使用 openpyxl；数据读取交给 `python-calamine`，Sheet 名与 XML 操作直接走 `zipfile`。
 
-```
-sifang-data-importer/
-├── main.py                      # 应用入口：初始化本地库/主题/托盘、自动连接、连接管理循环
-├── app/                         # 业务逻辑层
-│   ├── config.py                # 连接配置读写（经由 local_db）
-│   ├── constants.py             # 全局常量（统一错误联系信息）
-│   ├── local_db.py              # 本地 SQLite（连接/映射/列映射/去重设置，建表迁移播种）
-│   ├── database.py              # SQL Server 连接、表检查、批量插入、批量 COUNT、清空
-│   ├── date_utils.py            # 日期归一化与解析（验证与导入共用）
-│   ├── excel_reader.py          # zipfile 读 Sheet 名 + calamine 流式分行读取
-│   ├── importer.py              # 导入编排器（逐表事务、预检、错误收集、日志与名单）
-│   ├── validator.py             # 离线数据验证（NOT NULL/长度/日期）
-│   ├── dedup.py                 # 数据去重（扫描定保留 + XML 手术写出 + 重复清单）
-│   ├── xlsx_surgery.py          # xlsx XML 手术引擎（行级删行/重排 + 引用修正）
-│   ├── error_list.py            # 导入错误名单 xlsx（汇总 + 明细）
-│   ├── error_msgs.py            # 数据库/ODBC 报错中文化
-│   ├── utils.py                 # 列字母、行号区间合并、判重键规范化、时间戳命名
-│   └── logger.py                # 导入/去重日志（1MB 轮转、多实例文件锁）
-├── ui/                          # 界面层（PySide6）
-│   ├── main_window.py           # 主窗口：文件选择、Sheet 概览、失败红标、去重/验证/导入入口
-│   ├── base_task_dialog.py      # 任务进度对话框基类（进度/状态/用时/日志/关闭）
-│   ├── connection_dialog.py     # 数据库连接管理（多连接列表、测试/连接）
-│   ├── import_dialog.py         # 导入进度与结果（含「打开错误名单」）
-│   ├── validate_dialog.py       # 验证进度与结果（错误表格 + 类型筛选）
-│   ├── dedup_settings_dialog.py # 去重设置（模式/判重列，摘要兼确认）
-│   ├── dedup_dialog.py          # 去重进度与结果（支持取消）
-│   ├── confirm_dialog.py        # 导入/验证前的映射确认
-│   ├── sheet_directory_dialog.py# Sheet名-表映射管理（搜索/编辑/新增/删除/批量替换）
-│   ├── column_mapping_dialog.py # 列映射只读展示
-│   ├── help_dialog.py           # 使用说明窗口（目录胶囊跳转）
-│   ├── help_content.py          # 使用说明正文（HTML）
-│   ├── settings_dialog.py       # 设置对话框（导入参数 + 主题外观，Ctrl+, 打开）
-│   ├── theme.py                 # 全局主题：亮/暗/跟随系统，色板字典 + 动态 QSS + 系统主题 watcher
-│   ├── toast.py                 # 顶部居中堆叠的非阻塞轻提示
-│   └── tray.py                  # 系统托盘图标与菜单
-├── assets/
-│   ├── icon.png                 # 托盘/窗口图标源文件（运行时圆角遮罩）
-│   ├── icon.ico                 # exe 文件图标
-│   └── icon_rounded_256.png     # 圆角图标预览
-├── 数据规范.png                 # 数据规范参考图（人工查看，程序不引用）
-├── 每周入库流程.html            # 每周例行操作说明（人工查看，程序不引用）
-├── sheet_names.txt              # 初始 Sheet 名列表（首次启动播种到 SQLite）
-├── create_all_tables.sql        # 目标表建表 DDL
-├── requirements.txt
-├── build.spec                   # PyInstaller 打包配置
-├── local.db                     # 运行时生成（与 exe 同目录）
-└── import_log.txt               # 运行时生成（超 1MB 轮转为 .bak）
-```
+## 性能实测
 
-## 使用流程
+数据来自真实业务日志，默认 4 个并行 worker、每批 5000 行：
 
-1. **连接数据库**：启动后自动尝试上次使用的连接；失败则打开「数据库连接管理」，可新增 / 删除连接，填写服务器、数据库、Schema（默认 dbo）、用户名、密码，点击「测试连接」成功后「连接」进入主窗口
-2. **选择 Excel 文件**：后台读取全部 Sheet 名称，概览显示序号、名称与最后导入时间
-3. **勾选要处理的 Sheet**：默认全选；可逐行勾选，或先点起始行再 Shift 点击结束行批量勾选；底部「全选」一键切换
-4. **数据去重（可选，每周例行）**：点击「开始去重」→ 选择模式（默认全局去重）与判重列（默认 D 企业名称）→ 输出「原名_已去重.xlsx」与重复清单 CSV；成功后自动切换到去重后文件
-5. **开始导入（失败自动跳过）**：核对映射后逐表执行「清空 → 批量插入 → 提交」；某表失败自动回滚并跳过，结束汇总「成功 X / 失败 Y」并展示数据库实际行数
-6. **处理错误名单**：有失败表时自动在源文件同目录生成错误名单 xlsx；「汇总」页按负责人统计，「明细」页可筛选定位
-7. **修正与补录**：业务修正后重新选择定稿文件，按提示「只勾选上次失败的 Sheet」一键补录，成功后红标消除
+| 场景 | 数据量 | 耗时 |
+|---|---|---|
+| 读取 Sheet 名 | 46 个 Sheet | 秒级（不加载单元格） |
+| 42 张表全量导入 | 340 万+ 行 | 110–210 秒 |
+| 全局去重 | 378 万行，删除 8.4 万条 | 约 8 分半 |
 
-## 安装与运行
+## 关键设计取舍
+
+1. **全量覆盖，而不是增量导入**：源数据没有「新增 / 修改」标记字段，全量覆盖是唯一可靠语义；清空统一用 `DELETE` 而非 `TRUNCATE`，兼容没有 TRUNCATE 权限的账号。
+2. **逐表独立事务 + 连接探活**：每张表单独提交，表级或数据错误只回滚该表；用 `SELECT 1` 探活判断是否属于连接级故障，避免一张表的问题拖垮整批任务。
+3. **去重用 XML 手术，而不是重写工作簿**：另存为必然会丢格式；直接操作 worksheet XML 才能同时做到删行、重排行号与全格式保真。预扫描会校验行号对齐并拒止共享公式，取消时作废整个输出文件。
+4. **失败状态按表名持久化，而不是按文件**：业务修正后往往是一个新文件名；状态与文件名解耦，才能跨文件一键补录。
+5. **Sheet 名与数据读取分离**：读 Sheet 名只解包 `workbook.xml`，读数据才交给 calamine 流式处理，保证大文件下界面依然秒开。
+6. **单文件 exe 自动更新的坑**：运行中的 exe 不能自覆盖，因此由 PowerShell 接力脚本在主进程退出后完成「旧 exe 改名 → 新 exe 归位 → 拉起新版 → 失败回滚」；同时剥离 PyInstaller 的 `_PYI_*` 私有环境变量，避免新进程误判为旧程序的 worker 而加载已删除的 `_MEI` 目录。
+
+## 快速开始
+
+**环境要求**
+
+- Windows 10 / 11
+- Python 3.13+
+- SQL Server ODBC Driver 17 或 18（自动探测 11 / 13 / 17 / 18）
+- 目标表已提前建好：参考 `create_all_tables.sql`，表名 `enterprise_info_001~046`
 
 ```bash
 pip install -r requirements.txt
 python main.py
 ```
 
-## 打包为 exe
+**打包为单文件 exe**
 
 ```bash
-pyinstaller build.spec
+pyinstaller build.spec --noconfirm
 ```
 
-`build.spec` 会打包 `sheet_names.txt` 与 `assets/icon.png`，exe 图标使用 `assets/icon.ico`。
+`build.spec` 会把 `sheet_names.txt`、`assets/icon.png` 打进包内；`local.db` 与 `import_log.txt` 在首次运行时生成于 exe 同目录。
 
-## 说明
+**发版与自动更新**
 
-- 目标表结构需提前在 SQL Server 中建好（参考 `create_all_tables.sql`），工具本身不建表
-- 每次导入为全量覆盖：先清空目标表再插入全部数据
-- 导入/去重日志输出到 exe 同目录的 `import_log.txt`（超 1MB 自动轮转为 `.bak`）
-- 本地配置与状态存于 exe 同目录的 `local.db`（首次启动自动建表并从 `sheet_names.txt` 播种）
+1. 修改 `app/version.py` 中的 `__version__`
+2. `git tag -a vX.Y.Z -m "release vX.Y.Z"`
+3. `git push origin vX.Y.Z`
 
-## 主题
+GitHub Actions 会自动完成 Windows 打包、SHA256 旁车文件生成与 Release 发布；客户端通过 GitHub Releases 检查更新并在退出后整包替换。
 
-菜单栏「设置」提供三种主题：**亮色 / 暗色 / 跟随系统**（默认）。跟随系统时，程序每 5 秒轮询 Windows 注册表检测系统明暗主题切换，自动实时更新。主题切换通过 `QApplication.setStyleSheet` 全局生效，所有打开的窗口即时刷新无需重启。
+**项目边界**
 
-主题实现基于色板字典 + 单次编写的 QSS 模板（`ui/theme.py`），后续如需新增主题（如深蓝）只需在 `COLOR_PALETTES` 里加一个新色板字典即可，QSS 不用改。所有动态取颜色的 UI 组件（Toast、状态栏文字等）通过 `current_theme()["KEY"]` 运行时读取，自动跟随主题变化。
+- 每次导入为全量覆盖，不做增量导入、数据对比或清洗；
+- 工具不建表、不做用户权限与 Web / API，也不生成报表；
+- 源数据文件不随仓库分发，运行时由用户选择。
 
-## 遇到问题
+## 反馈
 
-所有错误均会弹窗提示。本工具为内部使用，如需帮助请联系：
+使用问题或建议请提 [Issue](https://github.com/yhg-xxx/sifang-data-importer/issues)。
 
-**世贸项目部-数据组-王霖霖，世贸项目部-数据组-张同宁**
+本仓库未附带开源许可证；如需复用代码，请先联系作者。
